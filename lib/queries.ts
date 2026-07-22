@@ -24,6 +24,14 @@ const MONTH_LABELS = [
 // Ambos LEFT JOIN sobre claves únicas (interaction_id is_current / campaign_code) → no abre filas.
 const FROM = `\`${FACT_TABLE}\` f ${SILVER_JOIN} LEFT JOIN \`${DIM_CAMPAIGN}\` d ON f.campaign = d.campaign_code`;
 
+// start_date está em UTC na fonte; a operação é UTC-3. Converter para hora LOCAL
+// antes de extrair hora/minuto/dia-da-semana (franjas, mapa de calor, intradía).
+const TZ = "America/Asuncion";
+const LOCAL_START = `DATETIME(TIMESTAMP(f.start_date), '${TZ}')`;
+// Data LOCAL da interação (o date_start da fonte é UTC → erra ~0,7% na virada do dia).
+// start_date nunca é nulo em escopo, então é seguro derivar daqui.
+const LOCAL_DATE = `DATE(${LOCAL_START})`;
+
 // Aggregated metric expressions (FLOAT64 so the client returns JS numbers).
 //  recibidas   = interacciones en alcance        (COUNT *)
 //  atendidas   = is_taken
@@ -76,15 +84,15 @@ function whereOf(f: Filters, includeMonth = true) {
   if (includeMonth) {
     // filtro de fecha = UNIÓN (OR) de los tokens seleccionados (año/mes/día)
     const ors: string[] = [];
-    if (years.length) { ors.push("CAST(EXTRACT(YEAR FROM f.date_start) AS STRING) IN UNNEST(@years)"); params.years = years; }
-    if (months.length) { ors.push("FORMAT_DATE('%Y-%m', f.date_start) IN UNNEST(@months)"); params.months = months; }
-    if (days.length) { ors.push("FORMAT_DATE('%Y-%m-%d', f.date_start) IN UNNEST(@days)"); params.days = days; }
+    if (years.length) { ors.push(`CAST(EXTRACT(YEAR FROM ${LOCAL_DATE}) AS STRING) IN UNNEST(@years)`); params.years = years; }
+    if (months.length) { ors.push(`FORMAT_DATE('%Y-%m', ${LOCAL_DATE}) IN UNNEST(@months)`); params.months = months; }
+    if (days.length) { ors.push(`FORMAT_DATE('%Y-%m-%d', ${LOCAL_DATE}) IN UNNEST(@days)`); params.days = days; }
     if (ors.length) cond.push("(" + ors.join(" OR ") + ")");
   } else {
     // tendência mensal: restringe aos ANOS envolvidos na seleção (ou todos)
     const allYears = [...new Set(f.periods.map((p) => p.slice(0, 4)))];
     if (allYears.length) {
-      cond.push("CAST(EXTRACT(YEAR FROM f.date_start) AS STRING) IN UNNEST(@yall)");
+      cond.push(`CAST(EXTRACT(YEAR FROM ${LOCAL_DATE}) AS STRING) IN UNNEST(@yall)`);
       params.yall = allYears;
     }
   }
@@ -111,13 +119,13 @@ const slotLabel = (slot: number) => {
 
 export async function getMeta(): Promise<MetaPayload> {
   const [ym, days, cli, camp, ag, mx] = await Promise.all([
-    bqQuery(`SELECT DISTINCT EXTRACT(YEAR FROM f.date_start) AS y, EXTRACT(MONTH FROM f.date_start) AS m FROM \`${FACT_TABLE}\` f ${SILVER_JOIN} WHERE ${BASE_SCOPE} AND f.date_start IS NOT NULL ORDER BY y, m`),
-    bqQuery(`SELECT DISTINCT FORMAT_DATE('%Y-%m', f.date_start) AS ym, EXTRACT(DAY FROM f.date_start) AS d FROM \`${FACT_TABLE}\` f ${SILVER_JOIN} WHERE ${BASE_SCOPE} AND f.date_start IS NOT NULL ORDER BY ym, d`),
+    bqQuery(`SELECT DISTINCT EXTRACT(YEAR FROM ${LOCAL_DATE}) AS y, EXTRACT(MONTH FROM ${LOCAL_DATE}) AS m FROM \`${FACT_TABLE}\` f ${SILVER_JOIN} WHERE ${BASE_SCOPE} AND ${LOCAL_DATE} IS NOT NULL ORDER BY y, m`),
+    bqQuery(`SELECT DISTINCT FORMAT_DATE('%Y-%m', ${LOCAL_DATE}) AS ym, EXTRACT(DAY FROM ${LOCAL_DATE}) AS d FROM \`${FACT_TABLE}\` f ${SILVER_JOIN} WHERE ${BASE_SCOPE} AND ${LOCAL_DATE} IS NOT NULL ORDER BY ym, d`),
     // clientes desde la dimensión (fuente canónica del cliente)
     bqQuery(`SELECT DISTINCT client_code AS v FROM \`${DIM_CAMPAIGN}\` WHERE client_code IS NOT NULL ORDER BY v`),
     bqQuery(`SELECT campaign_code AS v, client_code AS c FROM \`${DIM_CAMPAIGN}\` WHERE campaign_code IS NOT NULL ORDER BY v`),
     bqQuery(`SELECT DISTINCT f.first_take_agent AS v FROM \`${FACT_TABLE}\` f ${SILVER_JOIN} WHERE ${BASE_SCOPE} AND f.first_take_agent IS NOT NULL ORDER BY v LIMIT 200`),
-    bqQuery(`SELECT CAST(MAX(f.date_start) AS STRING) AS d FROM \`${FACT_TABLE}\` f ${SILVER_JOIN} WHERE ${BASE_SCOPE}`),
+    bqQuery(`SELECT CAST(MAX(${LOCAL_DATE}) AS STRING) AS d FROM \`${FACT_TABLE}\` f ${SILVER_JOIN} WHERE ${BASE_SCOPE}`),
   ]);
   const years = [...new Set(ym.map((r) => num(r.y)))].sort((a, b) => a - b);
   const monthsByYear: Record<string, number[]> = {};
@@ -193,9 +201,9 @@ export async function getAggregates(f: Filters): Promise<AggPayload> {
   const [kpis, kpisPrev, monthlyRows, franjaRows, heatRows, tipRows] = await Promise.all([
     kpisOf(f),
     kpisOf(prevFilters(f)),
-    bqQuery(`SELECT EXTRACT(YEAR FROM f.date_start) AS y, EXTRACT(MONTH FROM f.date_start) AS m, ${METRICS} FROM ${FROM} ${wYear.clause} GROUP BY y, m ORDER BY y, m`, wYear.params),
-    bqQuery(`SELECT DIV(EXTRACT(HOUR FROM f.start_date) * 60 + EXTRACT(MINUTE FROM f.start_date), 30) AS slot, ${METRICS} FROM ${FROM} ${wFull.clause} AND f.start_date IS NOT NULL GROUP BY slot ORDER BY slot`, wFull.params),
-    bqQuery(`SELECT EXTRACT(DAYOFWEEK FROM f.date_start) AS dn, EXTRACT(HOUR FROM f.start_date) AS h, CAST(COUNT(*) AS FLOAT64) AS rec, IFNULL(SAFE_DIVIDE(COUNTIF(f.is_taken), COUNT(*)) * 100, 0) AS atencion FROM ${FROM} ${wFull.clause} AND f.start_date IS NOT NULL GROUP BY dn, h`, wFull.params),
+    bqQuery(`SELECT EXTRACT(YEAR FROM ${LOCAL_DATE}) AS y, EXTRACT(MONTH FROM ${LOCAL_DATE}) AS m, ${METRICS} FROM ${FROM} ${wYear.clause} GROUP BY y, m ORDER BY y, m`, wYear.params),
+    bqQuery(`SELECT DIV(EXTRACT(HOUR FROM ${LOCAL_START}) * 60 + EXTRACT(MINUTE FROM ${LOCAL_START}), 30) AS slot, ${METRICS} FROM ${FROM} ${wFull.clause} AND f.start_date IS NOT NULL GROUP BY slot ORDER BY slot`, wFull.params),
+    bqQuery(`SELECT EXTRACT(DAYOFWEEK FROM ${LOCAL_START}) AS dn, EXTRACT(HOUR FROM ${LOCAL_START}) AS h, CAST(COUNT(*) AS FLOAT64) AS rec, IFNULL(SAFE_DIVIDE(COUNTIF(f.is_taken), COUNT(*)) * 100, 0) AS atencion FROM ${FROM} ${wFull.clause} AND f.start_date IS NOT NULL GROUP BY dn, h`, wFull.params),
     bqQuery(`SELECT IFNULL(NULLIF(SPLIT(f.disposition_tree_path, '/')[SAFE_OFFSET(1)], ''), '(Sin tipificar)') AS cat, CAST(COUNT(*) AS FLOAT64) AS n FROM ${FROM} ${wFull.clause} AND f.is_taken GROUP BY cat ORDER BY n DESC LIMIT 12`, wFull.params),
   ]);
 
@@ -242,7 +250,7 @@ export async function getDay(
   if (agentId !== "ALL") params.agent = agentId;
   const scopeClause = scope.length ? " AND " + scope.join(" AND ") : "";
 
-  const SLOT = "DIV(EXTRACT(HOUR FROM f.start_date) * 60 + EXTRACT(MINUTE FROM f.start_date), 30)";
+  const SLOT = `DIV(EXTRACT(HOUR FROM ${LOCAL_START}) * 60 + EXTRACT(MINUTE FROM ${LOCAL_START}), 30)`;
 
   // baseline dates: same weekday, previous N weeks
   const dates: string[] = [];
@@ -250,17 +258,17 @@ export async function getDay(
   params.dates = dates;
 
   const [actualRows, baseRows, agentRows] = await Promise.all([
-    bqQuery(`SELECT ${SLOT} AS slot, ${METRICS} FROM ${FROM} WHERE ${BASE_SCOPE} AND f.date_start = @date${scopeClause}${agentCond} AND f.start_date IS NOT NULL GROUP BY slot ORDER BY slot`, params),
+    bqQuery(`SELECT ${SLOT} AS slot, ${METRICS} FROM ${FROM} WHERE ${BASE_SCOPE} AND ${LOCAL_DATE} = @date${scopeClause}${agentCond} AND f.start_date IS NOT NULL GROUP BY slot ORDER BY slot`, params),
     bqQuery(`
       WITH per_day AS (
-        SELECT f.date_start AS call_date, ${SLOT} AS slot,
+        SELECT ${LOCAL_DATE} AS call_date, ${SLOT} AS slot,
           CAST(COUNT(*) AS FLOAT64) AS rec,
           CAST(COUNTIF(f.is_taken) AS FLOAT64) AS ate,
           CAST(COUNTIF(f.is_abandoned) AS FLOAT64) AS aband,
           IFNULL(SAFE_DIVIDE(COUNTIF(f.is_taken AND f.is_sl_positive), COUNTIF(f.is_taken)) * 100, 0) AS slap,
           IFNULL(SAFE_DIVIDE(SUM(IF(f.is_taken, f.attention_time_sec + f.wrapup_time_sec, 0)), COUNTIF(f.is_taken)), 0) AS tmo
         FROM ${FROM}
-        WHERE ${BASE_SCOPE} AND FORMAT_DATE('%Y-%m-%d', f.date_start) IN UNNEST(@dates)${scopeClause}${agentCond} AND f.start_date IS NOT NULL
+        WHERE ${BASE_SCOPE} AND FORMAT_DATE('%Y-%m-%d', ${LOCAL_DATE}) IN UNNEST(@dates)${scopeClause}${agentCond} AND f.start_date IS NOT NULL
         GROUP BY call_date, slot)
       SELECT slot,
         APPROX_QUANTILES(rec, 100)[OFFSET(50)] AS recMed,
@@ -271,7 +279,7 @@ export async function getDay(
         APPROX_QUANTILES(slap, 100)[OFFSET(50)] AS slaMed,
         APPROX_QUANTILES(tmo, 100)[OFFSET(50)] AS tmoMed
       FROM per_day GROUP BY slot ORDER BY slot`, params),
-    bqQuery(`SELECT f.first_take_agent AS agent, CAST(COUNTIF(f.is_taken) AS FLOAT64) AS ate, IFNULL(SAFE_DIVIDE(SUM(IF(f.is_taken, f.attention_time_sec + f.wrapup_time_sec, 0)), COUNTIF(f.is_taken)), 0) AS tmo FROM ${FROM} WHERE ${BASE_SCOPE} AND f.date_start = @date${scopeClause} AND f.first_take_agent IS NOT NULL GROUP BY agent ORDER BY ate DESC LIMIT 50`, params),
+    bqQuery(`SELECT f.first_take_agent AS agent, CAST(COUNTIF(f.is_taken) AS FLOAT64) AS ate, IFNULL(SAFE_DIVIDE(SUM(IF(f.is_taken, f.attention_time_sec + f.wrapup_time_sec, 0)), COUNTIF(f.is_taken)), 0) AS tmo FROM ${FROM} WHERE ${BASE_SCOPE} AND ${LOCAL_DATE} = @date${scopeClause} AND f.first_take_agent IS NOT NULL GROUP BY agent ORDER BY ate DESC LIMIT 50`, params),
   ]);
 
   const baseBySlot = new Map<number, Record<string, unknown>>();
